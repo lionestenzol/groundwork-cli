@@ -37,6 +37,7 @@ def derive(root: Path, index: dict[str, Any]) -> tuple[list[dict], dict, dict]:
             "path": path,
             "files": e.get("file_count", 0),
             "loc": e.get("total_loc", 0),
+            "shallow": e.get("shallow", False),
         })
     churn = build_map.compute_churn(root, days=30)
     # No curated edges / import graph in standalone mode → edge-derived findings

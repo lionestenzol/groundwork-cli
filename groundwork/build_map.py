@@ -151,6 +151,33 @@ def compute_churn(root, days=30):
     return churn
 
 
+TEST_DIR_NAMES = ("tests", "test", "__tests__", "spec", "specs")
+# Test-file conventions by ecosystem. The JS/TS family is spelled out because a
+# repo that tests with `node --test` names its files *.test.mjs — matching only
+# *.test.ts used to report those subsystems as having no tests at all.
+TEST_FILE_PATTERNS = (
+    "test_*.py", "*_test.py",
+    "*.test.ts", "*.test.tsx", "*.test.js", "*.test.jsx", "*.test.mjs", "*.test.cjs",
+    "*.spec.ts", "*.spec.tsx", "*.spec.js", "*.spec.jsx", "*.spec.mjs", "*.spec.cjs",
+    "*-test.js", "*-test.mjs", "*-test.ts",
+    "*_test.go", "*_test.rs",
+)
+
+
+def in_subsystem(file_path, svc):
+    """True if a repo-relative path belongs to `svc`.
+
+    A shallow root subsystem is the repo's top-level files only — its
+    subdirectories are separate subsystems — so it matches paths with no
+    separator. A non-shallow "." is the single-package fallback and owns
+    the whole tree.
+    """
+    path = svc.get("path") or f"{svc['group']}/{svc['name']}"
+    if path in (".", ""):
+        return "/" not in file_path if svc.get("shallow") else True
+    return file_path.startswith(path.rstrip("/") + "/")
+
+
 PREVIEW_LINES = 80
 PREVIEW_CHAR_CAP = 5500
 
@@ -254,12 +281,14 @@ def compute_insights(services, file_graphs, churn, root, retired_set, service_ed
         svc_dir = root / s.get("path", f"{s['group']}/{s['name']}")
         if not svc_dir.is_dir():
             continue
-        has_tests = any((svc_dir / d).is_dir() for d in ("tests", "test", "__tests__"))
+        has_tests = any((svc_dir / d).is_dir() for d in TEST_DIR_NAMES)
         if not has_tests:
+            # A shallow root owns only its own files; its subdirectories are
+            # other subsystems and their tests are not this one's.
+            find = svc_dir.glob if s.get("shallow") else svc_dir.rglob
             try:
-                patterns = ("test_*.py", "*_test.py", "*.test.ts", "*.test.tsx", "*.spec.ts")
-                for pat in patterns:
-                    if next(svc_dir.rglob(pat), None):
+                for pat in TEST_FILE_PATTERNS:
+                    if next(find(pat), None):
                         has_tests = True
                         break
             except OSError:
@@ -269,8 +298,7 @@ def compute_insights(services, file_graphs, churn, root, retired_set, service_ed
 
     svc_churn = {s["name"]: 0 for s in services}
     for s in services:
-        prefix = s.get("path", f"{s['group']}/{s['name']}") + "/"
-        svc_churn[s["name"]] = sum(c for p, c in churn.items() if p.startswith(prefix))
+        svc_churn[s["name"]] = sum(c for p, c in churn.items() if in_subsystem(p, s))
 
     stale = sorted([
         s["name"] for s in services
@@ -279,11 +307,12 @@ def compute_insights(services, file_graphs, churn, root, retired_set, service_ed
         and s["name"] not in retired_set
     ])
 
+    # Most specific subsystem wins, so a nested one is not swallowed by its parent.
+    by_depth = sorted(services, key=lambda s: -len(s.get("path") or ""))
     flat = []
     for path, count in churn.items():
-        for s in services:
-            prefix = s.get("path", f"{s['group']}/{s['name']}") + "/"
-            if path.startswith(prefix):
+        for s in by_depth:
+            if in_subsystem(path, s):
                 flat.append({"path": path, "count": count, "svc": s["name"]})
                 break
     top_churn = sorted(flat, key=lambda x: -x["count"])[:10]
@@ -352,6 +381,7 @@ def build(root: Path, config: dict[str, Any]) -> dict[str, Any]:
             "loc": e.get("total_loc", 0),
             "deps_count": len(e.get("deps", [])),
             "in_autostart": e.get("in_autostart", False),
+            "shallow": e.get("shallow", False),
             "purpose": purposes.get(name, ""),
             "entry_points": e.get("entry_points", []),
         })
@@ -396,7 +426,8 @@ def build(root: Path, config: dict[str, Any]) -> dict[str, Any]:
         svc_obj = next((s for s in services if s["name"] == svc), None)
         if not svc_obj:
             continue
-        prefix = svc_obj.get("path", f"{svc_obj['group']}/{svc}") + "/"
+        path = svc_obj.get("path") or f"{svc_obj['group']}/{svc}"
+        prefix = "" if path in (".", "") else path.rstrip("/") + "/"
         file_churn[svc] = {}
         for node in g["nodes"]:
             full = prefix + node["id"]

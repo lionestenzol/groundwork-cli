@@ -205,7 +205,22 @@ def _has_source(d: Path, limit: int = 2000) -> bool:
     return False
 
 
-def walk_subsystem(subsystem_dir: Path) -> dict[str, Any]:
+def _has_own_source(d: Path) -> bool:
+    """True if `d` holds source files directly (ignoring its subdirectories)."""
+    try:
+        entries = list(d.iterdir())
+    except OSError:
+        return False
+    return any(
+        p.is_file() and p.suffix.lower() in SOURCE_EXT and not SKIP_FILE.search(p.name)
+        for p in entries
+    )
+
+
+def walk_subsystem(subsystem_dir: Path, *, shallow: bool = False) -> dict[str, Any]:
+    """Measure one subsystem. With ``shallow``, only files directly in
+    ``subsystem_dir`` are counted — used for a flat repo's root, whose
+    subdirectories are indexed as subsystems of their own."""
     deps: set[str] = set()
     file_count = 0
     total_loc = 0
@@ -221,11 +236,14 @@ def walk_subsystem(subsystem_dir: Path) -> dict[str, Any]:
             entry_points.append(cand.replace("\\", "/"))
 
     for root, dirs, files in os.walk(subsystem_dir):
-        # Prune excluded dirs, vendor dirs, and nested git repos (vendored clones).
-        dirs[:] = [d for d in dirs
-                   if d not in EXCLUDE_DIRS and not d.startswith(".")
-                   and d.lower() not in VENDOR_DIRS
-                   and not (Path(root) / d / ".git").exists()]
+        if shallow:
+            dirs[:] = []
+        else:
+            # Prune excluded dirs, vendor dirs, and nested git repos (vendored clones).
+            dirs[:] = [d for d in dirs
+                       if d not in EXCLUDE_DIRS and not d.startswith(".")
+                       and d.lower() not in VENDOR_DIRS
+                       and not (Path(root) / d / ".git").exists()]
         rel_root = Path(root).relative_to(subsystem_dir)
         for f in files:
             fp = Path(root) / f
@@ -303,7 +321,13 @@ def discover_systems(root: Path, groups: list[str] | None) -> list[tuple[str, st
                if d.is_dir() and d.name not in EXCLUDE_DIRS and not d.name.startswith(".")]
     code_subdirs = [d for d in subdirs if _has_source(d)]
     if code_subdirs:
-        return [(d.name, d.name, d, d.name) for d in code_subdirs]
+        systems = [(d.name, d.name, d, d.name) for d in code_subdirs]
+        # A repo can be flat AND have code subdirs — the root's own files are
+        # still source, and dropping them silently loses whole subsystems.
+        # Indexed shallowly so the subdirs above are not counted twice.
+        if _has_own_source(root):
+            systems.insert(0, (".", root.name, root, "."))
+        return systems
     return [(".", root.name, root, ".")]
 
 
@@ -314,9 +338,13 @@ def build_index(root: Path, *, groups: list[str] | None = None,
     systems = discover_systems(root, groups)
     entries: list[dict[str, Any]] = []
     for group, name, sdir, rel_path in systems:
-        data = walk_subsystem(sdir)
+        # path "." means the whole repo when it is the only subsystem, and the
+        # repo's top-level files when it sits alongside subdirectory subsystems.
+        shallow = rel_path == "." and len(systems) > 1
+        data = walk_subsystem(sdir, shallow=shallow)
         entries.append({
             "path": rel_path,
+            "shallow": shallow,
             "group": group,
             "name": name,
             "language": data["language"],
